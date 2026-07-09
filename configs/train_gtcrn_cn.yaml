@@ -1,0 +1,50 @@
+seed: 42
+device: cpu
+
+distributed:
+  enabled: false
+  backend: auto
+  init_method: env://
+
+dataset:
+  train:
+    noisy_dir: data/prepared/baseline_cn_v1/train/noisy
+    clean_dir: data/prepared/baseline_cn_v1/train/clean
+  valid:
+    noisy_dir: data/prepared/baseline_cn_v1/valid/noisy
+    clean_dir: data/prepared/baseline_cn_v1/valid/clean
+  sample_rate: 16000
+  n_fft: 512
+  hop_length: 256
+  win_length: 512
+
+loader:
+  batch_size: 8
+  num_workers: 0
+
+optimizer:
+  lr: 0.001
+  weight_decay: 0.0
+
+scheduler:
+  name: step
+  step_size: 1
+  gamma: 0.9
+
+audio:
+  sample_rate: 16000
+  n_fft: 512
+  hop_length: 256
+  win_length: 512
+
+trainer:
+  epochs: 20
+  grad_clip: 5.0
+  amp: false
+  checkpoint_dir: checkpoints/gtcrn_baseline_cn
+  log_dir: checkpoints/gtcrn_baseline_cn/logs
+  resume_from: null
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0

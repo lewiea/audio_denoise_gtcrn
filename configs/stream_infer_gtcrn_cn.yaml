@@ -1,0 +1,10 @@
+device: cpu
+checkpoint: checkpoints/gtcrn_baseline_cn/best.pt
+input_wav: data/prepared/baseline_cn_v1/valid/noisy/valid_00000.wav
+output_wav: outputs/valid_00000_cn_stream_enh.wav
+
+audio:
+  sample_rate: 16000
+  n_fft: 512
+  hop_length: 256
+  win_length: 512

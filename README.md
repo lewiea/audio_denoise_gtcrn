@@ -1,0 +1,57 @@
+# Audio Denoise GTCRN
+
+一个放在 `~/01_ai` 下的音频训练/推理框架，默认实现 GTCRN 语音降噪网络，并提供：
+
+- 配置化数据集加载
+- 单机训练入口
+- 文件推理入口
+- 低延迟流式块推理入口
+- 核心单元测试
+- 轻量示例数据生成脚本
+- 文本日志 / TensorBoard / metrics.jsonl
+- checkpoint 保存与断点恢复
+- scheduler / AMP / early stopping
+- 基础评估指标接口（SI-SNR / STFT-L1，STOI/PESQ 预留）
+
+目录结构：
+
+- `src/gtcrn_framework/`：核心框架代码
+- `configs/`：训练、离线推理、流式推理配置
+- `scripts/`：训练、推理、流式推理、样例数据生成
+- `tests/`：TDD 测试
+- `data/`：本地数据位
+- `checkpoints/`：模型权重输出
+- `outputs/`：增强结果输出
+
+快速开始：
+
+1. 安装：`pip install -e .`
+2. 生成样例数据：`python scripts/make_sample_dataset.py --root data/sample`
+3. 训练：`python scripts/train.py --config configs/train_gtcrn.yaml`
+4. 断点恢复训练：`python scripts/train.py --config configs/train_gtcrn.yaml --resume checkpoints/gtcrn_baseline/last.pt`
+5. 离线推理：`python scripts/infer.py --config configs/infer_gtcrn.yaml`
+6. 流式推理：`python scripts/stream_infer.py --config configs/stream_infer_gtcrn.yaml --chunk-size 1024`
+7. TensorBoard：`tensorboard --logdir checkpoints/gtcrn_baseline/logs/tensorboard`
+8. 完整教程：`TUTORIAL.md`
+9. 数据接入指南：`DATASET_GUIDE.md`
+10. 开发者源码指南：`DEV_GUIDE.md`
+11. 数据源下载与落地方案：`DATASET_SOURCE_PLAN.md`
+12. 数据目录初始化脚本：`bash scripts/download_sources.sh data`
+13. baseline 数据混音脚本：`python scripts/prepare_baseline_dataset.py --help`
+14. 数据集审计脚本：`python scripts/dataset_audit.py --help`
+15. baseline 一键串联脚本：`bash scripts/make_baseline_v1.sh data`
+16. 中文 baseline 一键串联脚本：`bash scripts/make_baseline_cn_v1.sh data`
+17. 中文 sample 数据生成/验证入口：`bash scripts/make_sample_dataset_cn.sh data`
+18. 中文训练配置：`configs/train_gtcrn_cn.yaml`
+19. 中文 sample 训练配置：`configs/train_gtcrn_cn_sample.yaml`
+20. 中文离线推理配置：`configs/infer_gtcrn_cn.yaml`
+21. 中文流式推理配置：`configs/stream_infer_gtcrn_cn.yaml`
+22. 中文 sample 离线推理配置：`configs/infer_gtcrn_cn_sample.yaml`
+23. 中文 sample 流式推理配置：`configs/stream_infer_gtcrn_cn_sample.yaml`
+
+说明：
+- 单卡训练继续使用：`python scripts/train.py --config configs/train_gtcrn.yaml`
+- 多卡/分布式训练使用 torchrun，例如：`torchrun --standalone --nproc_per_node=2 scripts/train.py --config configs/train_gtcrn_cn.yaml`
+- 训练配置中的 `distributed.enabled` 默认为 `false`；用 `torchrun` 启动且 `WORLD_SIZE>1` 时会自动进入分布式模式。
+- 当前 streaming 已能在 flush 前持续输出已确认样本，不再等到结尾一次性输出。
+- 当前指标接口默认产出 `si_snr` 与 `stft_l1`，`stoi/pesq` 预留为后续安装可选依赖后接入。
