@@ -134,11 +134,11 @@ torchrun --standalone --nproc_per_node=2 scripts/train.py --config configs/train
 ```
 
 说明：
+- 训练入口已经迁移到 `lightning`，仍然保留原来的 YAML 配置格式
 - 单卡 CPU/GPU 仍然直接运行 `python scripts/train.py ...`
-- 多卡启动时会自动读取 `RANK` / `WORLD_SIZE` / `LOCAL_RANK`
-- 训练集会自动切换为 `DistributedSampler`
-- 只有 rank 0 写日志、TensorBoard、metrics 和 checkpoint，避免多进程互相覆盖
-- checkpoint 会保存未包裹的模型参数，因此单卡和多卡之间可以互相 resume
+- 多卡启动时 Lightning 会接管 DDP 进程同步
+- 只有 rank 0 写日志、TensorBoard、metrics 和 `last.pt` / `best.pt` 兼容 checkpoint，避免多进程互相覆盖
+- `--resume` 继续支持旧的 `.pt` checkpoint；Lightning `.ckpt` 也可以作为恢复入口
 
 你会看到类似输出：
 
@@ -154,11 +154,13 @@ epoch=2 train_loss=... valid_loss=... si_snr=... stft_l1=... lr=...
 1. 读取配置
 - `configs/train_gtcrn.yaml`
 
-2. 创建数据集与 DataLoader
+2. 创建 Lightning DataModule
+- `GTCRNDataModule`
 - noisy / clean wav 自动配对
 
-3. 构建模型
-- `GTCRN()`
+3. 构建 LightningModule
+- `GTCRNLightningModule`
+- 内部封装 `GTCRN()`
 
 4. 构建 loss
 - `HybridLoss`
@@ -167,14 +169,14 @@ epoch=2 train_loss=... valid_loss=... si_snr=... stft_l1=... lr=...
 - 当前默认 `Adam`
 - 当前示例 scheduler 是 `StepLR`
 
-6. 每个 epoch 执行
+6. 交给 Lightning Trainer 执行每个 epoch
 - train
 - valid
 - 计算基础指标
-- 打印日志
+- 打印兼容日志
 - 写 TensorBoard
 - 写 metrics.jsonl
-- 保存 checkpoint
+- 保存 `last.pt` / `best.pt` 兼容 checkpoint
 
 ---
 
@@ -219,11 +221,10 @@ tensorboard --logdir checkpoints/gtcrn_baseline/logs/tensorboard
 ```
 
 你可以看到至少这些曲线：
-- `train/loss`
-- `valid/loss`
-- `valid/si_snr`
-- `valid/stft_l1`
-- `optimizer/lr`
+- `train_loss`
+- `valid_loss`
+- `valid_si_snr`
+- `valid_stft_l1`
 
 ---
 

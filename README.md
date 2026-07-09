@@ -3,7 +3,7 @@
 一个放在 `~/01_ai` 下的音频训练/推理框架，默认实现 GTCRN 语音降噪网络，并提供：
 
 - 配置化数据集加载
-- 单机训练入口
+- 基于 Lightning 的训练入口（保留原配置格式）
 - 文件推理入口
 - 低延迟流式块推理入口
 - 核心单元测试
@@ -51,7 +51,8 @@
 
 说明：
 - 单卡训练继续使用：`python scripts/train.py --config configs/train_gtcrn.yaml`
+- 训练入口已迁移到 `lightning`：核心封装在 `GTCRNLightningModule` 与 `GTCRNDataModule`，旧 YAML 配置仍可直接使用。
 - 多卡/分布式训练使用 torchrun，例如：`torchrun --standalone --nproc_per_node=2 scripts/train.py --config configs/train_gtcrn_cn.yaml`
-- 训练配置中的 `distributed.enabled` 默认为 `false`；用 `torchrun` 启动且 `WORLD_SIZE>1` 时会自动进入分布式模式。
+- Lightning 会接管 DDP 进程同步；当前仍保留 rank 0 写日志、metrics 和 `last.pt` / `best.pt` 的兼容产物。
 - 当前 streaming 已能在 flush 前持续输出已确认样本，不再等到结尾一次性输出。
 - 当前指标接口默认产出 `si_snr` 与 `stft_l1`，`stoi/pesq` 预留为后续安装可选依赖后接入。

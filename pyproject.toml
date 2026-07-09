@@ -15,7 +15,8 @@ dependencies = [
   "scipy",
   "librosa",
   "einops",
-  "pyyaml"
+  "pyyaml",
+  "lightning>=2.4"
 ]
 
 [tool.setuptools]
