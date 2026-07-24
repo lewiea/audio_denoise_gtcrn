@@ -37,6 +37,7 @@ def _write_train_config(tmp_path: Path, data_root: Path, distributed: dict | Non
         },
         'loader': {'batch_size': 1, 'num_workers': 0},
         'optimizer': {'lr': 0.001, 'weight_decay': 0.0},
+        'scheduler': {'name': 'step', 'step_size': 1, 'gamma': 0.9},
         'trainer': {
             'epochs': 1,
             'grad_clip': 5.0,
@@ -71,6 +72,11 @@ def test_train_script_creates_logs_and_metrics(tmp_path: Path):
     assert 'epoch=1' in result.stdout
     assert (tmp_path / 'ckpt' / 'logs' / 'train.log').exists()
     assert (tmp_path / 'ckpt' / 'logs' / 'metrics.jsonl').exists()
+    assert (tmp_path / 'ckpt' / 'last.ckpt').exists()
+    full_checkpoint = __import__('torch').load(tmp_path / 'ckpt' / 'last.ckpt', map_location='cpu')
+    assert full_checkpoint['global_step'] > 0
+    assert full_checkpoint['optimizer_states']
+    assert full_checkpoint['lr_schedulers']
 
 
 def test_train_script_runs_with_single_process_torchrun(tmp_path: Path):
@@ -104,4 +110,5 @@ def test_train_script_runs_with_single_process_torchrun(tmp_path: Path):
 
     assert 'epoch=1' in result.stdout
     assert (tmp_path / 'ckpt' / 'last.pt').exists()
+    assert (tmp_path / 'ckpt' / 'last.ckpt').exists()
     assert (tmp_path / 'ckpt' / 'logs' / 'metrics.jsonl').exists()

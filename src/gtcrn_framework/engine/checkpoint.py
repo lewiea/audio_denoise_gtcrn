@@ -14,6 +14,26 @@ def _strip_module_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     return {key.removeprefix('module.'): value for key, value in state_dict.items()}
 
 
+def extract_model_state_dict(checkpoint: Any) -> dict[str, Any]:
+    """Read either the project's .pt payload or a full Lightning .ckpt payload."""
+
+    if not isinstance(checkpoint, dict):
+        return checkpoint
+    if 'model' in checkpoint:
+        return _strip_module_prefix(checkpoint['model'])
+    if 'state_dict' in checkpoint:
+        lightning_state = checkpoint['state_dict']
+        model_state = {
+            key.removeprefix('model.'): value
+            for key, value in lightning_state.items()
+            if key.startswith('model.')
+        }
+        if not model_state:
+            raise ValueError('Lightning checkpoint does not contain model.* parameters')
+        return model_state
+    return _strip_module_prefix(checkpoint)
+
+
 def save_checkpoint(
     checkpoint_path: str | Path,
     model: torch.nn.Module,
@@ -45,8 +65,7 @@ def load_checkpoint(
     map_location: str | torch.device = 'cpu',
 ) -> dict[str, Any]:
     checkpoint = torch.load(checkpoint_path, map_location=map_location)
-    state_dict = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
-    unwrap_model(model).load_state_dict(_strip_module_prefix(state_dict))
+    unwrap_model(model).load_state_dict(extract_model_state_dict(checkpoint))
     if optimizer is not None and isinstance(checkpoint, dict) and 'optimizer' in checkpoint:
         optimizer.load_state_dict(checkpoint['optimizer'])
     return checkpoint

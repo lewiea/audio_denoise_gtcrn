@@ -2,14 +2,27 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from collections.abc import Mapping
+from typing import Any
 
 from gtcrn_framework.utils.audio import AudioConfig, istft
 
 
 class HybridLoss(nn.Module):
-    def __init__(self, n_fft: int = 512, hop_length: int = 256, win_length: int = 512):
+    def __init__(
+        self,
+        n_fft: int = 512,
+        hop_length: int = 256,
+        win_length: int = 512,
+        audio_config: AudioConfig | Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__()
-        self.audio_config = AudioConfig(n_fft=n_fft, hop_length=hop_length, win_length=win_length)
+        if audio_config is None:
+            self.audio_config = AudioConfig(n_fft=n_fft, hop_length=hop_length, win_length=win_length)
+        elif isinstance(audio_config, Mapping):
+            self.audio_config = AudioConfig(**audio_config)
+        else:
+            self.audio_config = audio_config
         self.mse = nn.MSELoss()
 
     def forward(self, pred_stft: torch.Tensor, true_stft: torch.Tensor) -> torch.Tensor:

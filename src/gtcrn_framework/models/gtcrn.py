@@ -1,14 +1,29 @@
 from __future__ import annotations
 
+import contextlib
+import math
+
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 
 
 class ERB(nn.Module):
-    def __init__(self, erb_subband_1: int, erb_subband_2: int, nfft: int = 512, high_lim: int = 8000, fs: int = 16000):
+    def __init__(
+        self,
+        erb_subband_1: int,
+        erb_subband_2: int,
+        nfft: int = 512,
+        high_lim: float = 8000,
+        fs: int = 16000,
+    ) -> None:
         super().__init__()
+        if high_lim > fs / 2:
+            raise ValueError(f'high_lim={high_lim} exceeds Nyquist frequency {fs / 2}')
+        if not 0 < erb_subband_1 < nfft // 2 + 1:
+            raise ValueError('erb_subband_1 must be inside the one-sided FFT bins')
         erb_filters = self.erb_filter_banks(erb_subband_1, erb_subband_2, nfft, high_lim, fs)
         nfreqs = nfft // 2 + 1
         self.erb_subband_1 = erb_subband_1
@@ -25,12 +40,24 @@ class ERB(nn.Module):
     def erb2hz(erb_f: float | np.ndarray) -> float | np.ndarray:
         return (10 ** (erb_f / 21.4) - 1) / 0.00437
 
-    def erb_filter_banks(self, erb_subband_1: int, erb_subband_2: int, nfft: int = 512, high_lim: int = 8000, fs: int = 16000) -> torch.Tensor:
+    def erb_filter_banks(
+        self,
+        erb_subband_1: int,
+        erb_subband_2: int,
+        nfft: int = 512,
+        high_lim: float = 8000,
+        fs: int = 16000,
+    ) -> torch.Tensor:
         low_lim = erb_subband_1 / nfft * fs
         erb_low = self.hz2erb(low_lim)
         erb_high = self.hz2erb(high_lim)
         erb_points = np.linspace(erb_low, erb_high, erb_subband_2)
         bins = np.round(self.erb2hz(erb_points) / fs * nfft).astype(np.int32)
+        if np.any(np.diff(bins) <= 0):
+            raise ValueError(
+                'ERB bands collapse onto duplicate FFT bins; reduce erb_subband_2 '
+                'or increase nfft'
+            )
         erb_filters = np.zeros([erb_subband_2, nfft // 2 + 1], dtype=np.float32)
 
         erb_filters[0, bins[0] : bins[1]] = (bins[1] - np.arange(bins[0], bins[1]) + 1e-12) / (bins[1] - bins[0] + 1e-12)
@@ -204,10 +231,26 @@ class Decoder(nn.Module):
             ConvBlock(16, 2, (1, 5), stride=(1, 2), padding=(0, 2), use_deconv=True, is_last=True),
         ])
 
-    def forward(self, x: torch.Tensor, en_outs: list[torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        en_outs: list[torch.Tensor],
+        *,
+        return_context: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_layers = len(self.de_convs)
+        context: torch.Tensor | None = None
         for i in range(num_layers):
-            x = self.de_convs[i](x + en_outs[num_layers - 1 - i])
+            decoder_input = x + en_outs[num_layers - 1 - i]
+            if i == num_layers - 1:
+                # Rich 16-channel, 65-band decoder state used by the optional
+                # high-frequency head. The ordinary 16 kHz path ignores it.
+                context = decoder_input
+            x = self.de_convs[i](decoder_input)
+        if return_context:
+            if context is None:  # pragma: no cover - Decoder always has layers
+                raise RuntimeError('Decoder did not produce a context tensor')
+            return x, context
         return x
 
 
@@ -218,29 +261,242 @@ class Mask(nn.Module):
         return torch.stack([s_real, s_imag], dim=1)
 
 
-class GTCRN(nn.Module):
-    def __init__(self):
+def _resize_frequency(x: torch.Tensor, output_bins: int) -> torch.Tensor:
+    """Linearly resize only the last (frequency) dimension."""
+
+    if x.shape[-1] == output_bins:
+        return x
+    if output_bins <= 0:
+        raise ValueError('output_bins must be positive')
+    batch, channels, frames, bins = x.shape
+    flattened = x.permute(0, 2, 1, 3).reshape(batch * frames, channels, bins)
+    resized = F.interpolate(flattened, size=output_bins, mode='linear', align_corners=True)
+    return resized.reshape(batch, frames, channels, output_bins).permute(0, 2, 1, 3)
+
+
+class HighFreqLayer(nn.Module):
+    """Causal high-band complex-mask head conditioned on GTCRN decoder state.
+
+    The GTCRN/ERB backbone never sees the high-band spectrum. This head combines
+    its low-band speech context with local noisy high-band magnitude/real/imag
+    features. The final projection is identity-initialized so a fresh model
+    passes 8--12 kHz through until supervised gradients shape the mask.
+    """
+
+    def __init__(
+        self,
+        high_frequency_bins: int,
+        context_channels: int = 16,
+        hidden_channels: int = 16,
+        normalization_epsilon: float = 1e-4,
+    ) -> None:
         super().__init__()
-        self.erb = ERB(65, 64)
+        if high_frequency_bins <= 0:
+            raise ValueError('high_frequency_bins must be positive')
+        if hidden_channels <= 0:
+            raise ValueError('hidden_channels must be positive')
+        if normalization_epsilon <= 0:
+            raise ValueError('normalization_epsilon must be positive')
+        self.high_frequency_bins = high_frequency_bins
+        self.normalization_epsilon = normalization_epsilon
+        self.context_projection = nn.Conv2d(context_channels, hidden_channels, 1)
+        self.spectrum_projection = nn.Conv2d(3, hidden_channels, 1)
+        self.input_activation = nn.PReLU(hidden_channels)
+        self.depthwise = nn.Conv2d(
+            hidden_channels,
+            hidden_channels,
+            kernel_size=(3, 3),
+            groups=hidden_channels,
+        )
+        self.depth_activation = nn.PReLU(hidden_channels)
+        self.output_projection = nn.Conv2d(hidden_channels, 2, 1)
+        nn.init.zeros_(self.output_projection.weight)
+        nn.init.zeros_(self.output_projection.bias)
+        self.register_buffer(
+            '_identity_real_offset',
+            torch.tensor(math.atanh(0.5), dtype=torch.float32),
+            persistent=False,
+        )
+
+    def forward(self, context: torch.Tensor, noisy_high_spec: torch.Tensor) -> torch.Tensor:
+        if noisy_high_spec.ndim != 4 or noisy_high_spec.shape[1] != 2:
+            raise ValueError('Expected noisy_high_spec shaped [batch, 2, frame, frequency]')
+        if noisy_high_spec.shape[-1] != self.high_frequency_bins:
+            raise ValueError(
+                f'Expected {self.high_frequency_bins} high-frequency bins, '
+                f'got {noisy_high_spec.shape[-1]}'
+            )
+        if context.shape[0] != noisy_high_spec.shape[0] or context.shape[2] != noisy_high_spec.shape[2]:
+            raise ValueError('High-frequency context and spectrum batch/frame dimensions differ')
+
+        autocast_context = (
+            torch.autocast(device_type=context.device.type, enabled=False)
+            if context.device.type in {'cpu', 'cuda'}
+            else contextlib.nullcontext()
+        )
+        # The tiny head stays FP32 under AMP. In particular, summing the
+        # identity-initialized output-bias gradient over all high-band bins can
+        # overflow FP16 at GradScaler's initial 65536 scale.
+        with autocast_context:
+            context = _resize_frequency(context.float(), self.high_frequency_bins)
+            safe_spec = noisy_high_spec.float()
+            power = safe_spec.square().sum(dim=1, keepdim=True)
+            frame_scale = torch.sqrt(
+                power.mean(dim=-1, keepdim=True) + self.normalization_epsilon**2
+            )
+            frame_scale = frame_scale.clamp_min(self.normalization_epsilon).detach()
+            normalized_spec = safe_spec / frame_scale
+            normalized_magnitude = (
+                torch.sqrt(power + self.normalization_epsilon**2)
+                - self.normalization_epsilon
+            ) / frame_scale
+            spectrum_features = torch.cat(
+                [torch.log1p(normalized_magnitude), normalized_spec],
+                dim=1,
+            )
+
+            hidden = self.context_projection(context) + self.spectrum_projection(spectrum_features)
+            hidden = self.input_activation(hidden)
+            # Frequency padding is symmetric; time padding is left-only, so
+            # this layer adds no look-ahead beyond the configured STFT window.
+            hidden = F.pad(hidden, (1, 1, 2, 0))
+            hidden = self.depth_activation(self.depthwise(hidden))
+            raw_mask = self.output_projection(hidden)
+            identity_offset = self._identity_real_offset.to(dtype=raw_mask.dtype)
+            real_mask = 2.0 * torch.tanh(raw_mask[:, 0] + identity_offset)
+            imag_mask = 2.0 * torch.tanh(raw_mask[:, 1])
+        return torch.stack([real_mask, imag_mask], dim=1)
+
+
+class GTCRN(nn.Module):
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        n_fft: int = 512,
+        erb_subband_1: int = 65,
+        erb_subband_2: int = 64,
+        erb_high_lim: float | None = None,
+        erb_input_sample_rate: int | None = None,
+        highfreq_hidden_channels: int = 16,
+        normalize_input: bool = False,
+        normalization_epsilon: float = 1e-4,
+    ) -> None:
+        super().__init__()
+        # Two stride-2 encoder layers and their transposed-convolution mirrors
+        # are shape-compatible with the 129-band representation used upstream.
+        if erb_subband_1 + erb_subband_2 != 129:
+            raise ValueError('GTCRN requires erb_subband_1 + erb_subband_2 == 129')
+        if sample_rate <= 0 or n_fft <= 0:
+            raise ValueError('sample_rate and n_fft must be positive')
+        if normalization_epsilon <= 0:
+            raise ValueError('normalization_epsilon must be positive')
+        self.sample_rate = sample_rate
+        self.n_fft = n_fft
+        self.n_frequency_bins = n_fft // 2 + 1
+        self.erb_input_sample_rate = int(erb_input_sample_rate or sample_rate)
+        if not 0 < self.erb_input_sample_rate <= sample_rate:
+            raise ValueError('erb_input_sample_rate must be in (0, sample_rate]')
+        self.erb_input_bins = n_fft // 2 + 1
+        input_frequencies = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+        self.low_frequency_cutoff_hz = self.erb_input_sample_rate / 2.0
+        self.low_frequency_bins = int(
+            np.searchsorted(input_frequencies, self.low_frequency_cutoff_hz, side='right')
+        )
+        self.low_frequency_bins = min(self.low_frequency_bins, self.n_frequency_bins)
+        self.high_frequency_bins = self.n_frequency_bins - self.low_frequency_bins
+        self.normalize_input = bool(normalize_input)
+        self.normalization_epsilon = normalization_epsilon
+        self.erb = ERB(
+            erb_subband_1,
+            erb_subband_2,
+            nfft=n_fft,
+            high_lim=(
+                erb_high_lim
+                if erb_high_lim is not None
+                else self.erb_input_sample_rate / 2
+            ),
+            fs=self.erb_input_sample_rate,
+        )
         self.sfe = SFE(3, 1)
         self.encoder = Encoder()
         self.dpgrnn1 = DPGRNN(16, 33, 16)
         self.dpgrnn2 = DPGRNN(16, 33, 16)
         self.decoder = Decoder()
         self.mask = Mask()
+        self.high_freq_layer = (
+            HighFreqLayer(
+                self.high_frequency_bins,
+                context_channels=16,
+                hidden_channels=highfreq_hidden_channels,
+                normalization_epsilon=normalization_epsilon,
+            )
+            if self.high_frequency_bins > 0
+            else None
+        )
+
+    def norm(self, spec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Causally normalize from current/past low-band complex RMS."""
+
+        if not self.normalize_input:
+            scale = spec.new_ones((spec.shape[0], 1, 1, 1))
+            return spec, scale
+        # ERB isolation is strict: 8--12 kHz cannot influence the scale seen by
+        # the 0--8 kHz backbone. A cumulative prefix statistic also ensures a
+        # future frame never changes an already emitted mask.
+        safe_low_spec = spec[:, : self.low_frequency_bins].float()
+        frame_power = safe_low_spec.square().mean(dim=(1, 3), keepdim=True)
+        cumulative_power = frame_power.cumsum(dim=2)
+        frame_count = torch.arange(
+            1,
+            spec.shape[2] + 1,
+            device=spec.device,
+            dtype=cumulative_power.dtype,
+        ).view(1, 1, -1, 1)
+        scale = torch.sqrt(
+            cumulative_power / frame_count
+            + self.normalization_epsilon**2
+        )
+        scale = scale.clamp_min(self.normalization_epsilon).detach().to(dtype=spec.dtype)
+        return spec / scale, scale
+
+    @staticmethod
+    def inorm(spec: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """Restore the exact causal per-frame scale returned by :meth:`norm`."""
+
+        return spec * scale
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
-        spec_ref = spec
-        spec_real = spec[..., 0].permute(0, 2, 1)
-        spec_imag = spec[..., 1].permute(0, 2, 1)
+        if spec.ndim != 4 or spec.shape[-1] != 2:
+            raise ValueError('Expected spec shaped [batch, frequency, frame, 2]')
+        if spec.shape[1] != self.n_frequency_bins:
+            raise ValueError(
+                f'Expected {self.n_frequency_bins} one-sided FFT bins, got {spec.shape[1]}'
+            )
+
+        normalized_spec, inverse_scale = self.norm(spec)
+        spec_ref = normalized_spec.permute(0, 3, 2, 1)
+        low_spec_ref = spec_ref[..., : self.low_frequency_bins]
+        spec_real = low_spec_ref[:, 0]
+        spec_imag = low_spec_ref[:, 1]
         spec_mag = torch.sqrt(spec_real.square() + spec_imag.square() + 1e-12)
         feat = torch.stack([spec_mag, spec_real, spec_imag], dim=1)
+        # A 24 kHz spectrum contributes only its 0--8 kHz bins. They are
+        # interpolated onto the stock 16 kHz/257-bin grid so the official
+        # 65+64 ERB topology and all neural-layer tensor widths are preserved.
+        feat = _resize_frequency(feat, self.erb_input_bins)
         feat = self.erb.bm(feat)
         feat = self.sfe(feat)
         feat, en_outs = self.encoder(feat)
         feat = self.dpgrnn1(feat)
         feat = self.dpgrnn2(feat)
-        mask_feat = self.decoder(feat, en_outs)
-        mask = self.erb.bs(mask_feat)
-        spec_enh = self.mask(mask, spec_ref.permute(0, 3, 2, 1))
-        return spec_enh.permute(0, 3, 2, 1)
+        mask_feat, high_context = self.decoder(feat, en_outs, return_context=True)
+        low_mask = _resize_frequency(self.erb.bs(mask_feat), self.low_frequency_bins)
+        enhanced_parts = [self.mask(low_mask, low_spec_ref)]
+
+        if self.high_freq_layer is not None:
+            high_spec_ref = spec_ref[..., self.low_frequency_bins :]
+            high_mask = self.high_freq_layer(high_context, high_spec_ref)
+            enhanced_parts.append(self.mask(high_mask, high_spec_ref))
+
+        normalized_enhanced = torch.cat(enhanced_parts, dim=-1).permute(0, 3, 2, 1)
+        return self.inorm(normalized_enhanced, inverse_scale)

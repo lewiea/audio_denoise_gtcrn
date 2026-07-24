@@ -12,6 +12,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from gtcrn_framework.models import GTCRN
+from gtcrn_framework.engine import extract_model_state_dict
 from gtcrn_framework.streaming import GTCRNStreamer
 from gtcrn_framework.utils import AudioConfig, load_audio, load_yaml_config, save_audio
 
@@ -26,10 +27,12 @@ def main() -> None:
     device = torch.device(config.get('device', 'cpu'))
     audio_cfg = AudioConfig(**config['audio'])
 
-    model = GTCRN().to(device).eval()
+    model_config = dict(config.get('model', {}))
+    model_config.setdefault('sample_rate', audio_cfg.sample_rate)
+    model_config.setdefault('n_fft', audio_cfg.n_fft)
+    model = GTCRN(**model_config).to(device).eval()
     checkpoint = torch.load(config['checkpoint'], map_location=device)
-    state_dict = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
-    model.load_state_dict(state_dict)
+    model.load_state_dict(extract_model_state_dict(checkpoint))
 
     waveform = load_audio(config['input_wav'], audio_cfg.sample_rate).to(device)
     streamer = GTCRNStreamer(model=model, audio_config=audio_cfg, device=device)

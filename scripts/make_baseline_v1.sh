@@ -22,6 +22,8 @@ Forwarded prepare args:
   --segment-seconds S
   --snr-min DB
   --snr-max DB
+  --valid-snr-step DB
+  --resample
   --seed N
 EOF
 }

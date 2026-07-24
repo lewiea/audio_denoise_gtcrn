@@ -19,6 +19,12 @@ dependencies = [
   "lightning>=2.4"
 ]
 
+[project.optional-dependencies]
+metrics = [
+  "pesq>=0.0.4",
+  "pystoi>=0.4"
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

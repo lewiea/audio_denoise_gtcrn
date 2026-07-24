@@ -1,1 +1,3 @@
-from .dataset import AudioPairDataset, collate_audio_batch
+from .dataset import AudioPairDataset, DynamicMixDataset, collate_audio_batch
+
+__all__ = ['AudioPairDataset', 'DynamicMixDataset', 'collate_audio_batch']

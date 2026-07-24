@@ -138,7 +138,7 @@ torchrun --standalone --nproc_per_node=2 scripts/train.py --config configs/train
 - 单卡 CPU/GPU 仍然直接运行 `python scripts/train.py ...`
 - 多卡启动时 Lightning 会接管 DDP 进程同步
 - 只有 rank 0 写日志、TensorBoard、metrics 和 `last.pt` / `best.pt` 兼容 checkpoint，避免多进程互相覆盖
-- `--resume` 继续支持旧的 `.pt` checkpoint；Lightning `.ckpt` 也可以作为恢复入口
+- `.ckpt` 用于完整 `--resume`；旧 `.pt` 只作为模型权重 warm start
 
 你会看到类似输出：
 
@@ -177,6 +177,7 @@ epoch=2 train_loss=... valid_loss=... si_snr=... stft_l1=... lr=...
 - 写 TensorBoard
 - 写 metrics.jsonl
 - 保存 `last.pt` / `best.pt` 兼容 checkpoint
+- 保存 `last.ckpt` 和 valid loss 最优的若干 `candidate-*.ckpt`，用于完整恢复和候选评估
 
 ---
 
@@ -189,12 +190,15 @@ epoch=2 train_loss=... valid_loss=... si_snr=... stft_l1=... lr=...
 ```text
 checkpoints/gtcrn_baseline/
 ├── best.pt
-└── last.pt
+├── last.pt
+├── last.ckpt
+└── candidate-*.ckpt
 ```
 
 含义：
-- `last.pt`：最新一次训练状态
+- `last.pt`：最新模型权重和兼容元数据，作为 warm start
 - `best.pt`：验证损失最优状态
+- `last.ckpt`：模型、优化器、scheduler、epoch、global step 的完整训练状态
 
 ### 6.2 日志
 
@@ -235,19 +239,20 @@ tensorboard --logdir checkpoints/gtcrn_baseline/logs/tensorboard
 ```bash
 python scripts/train.py \
   --config configs/train_gtcrn.yaml \
-  --resume checkpoints/gtcrn_baseline/last.pt
+  --resume checkpoints/gtcrn_baseline/last.ckpt
 ```
 
 当前训练脚本会：
 - 恢复模型参数
 - 恢复优化器状态
+- 恢复 scheduler 和 global step（包括 loss curriculum）
 - 恢复 epoch 位置
 - 恢复 best loss 基线
 
 日志里会写类似：
 
 ```text
-Resumed from checkpoints/gtcrn_baseline/last.pt at epoch=2 best_loss=...
+Restored all states from checkpoints/gtcrn_baseline/last.ckpt
 ```
 
 ---
@@ -618,7 +623,7 @@ python scripts/make_sample_dataset.py --root data/sample
 
 python scripts/train.py --config configs/train_gtcrn.yaml
 
-python scripts/train.py --config configs/train_gtcrn.yaml --resume checkpoints/gtcrn_baseline/last.pt
+python scripts/train.py --config configs/train_gtcrn.yaml --resume checkpoints/gtcrn_baseline/last.ckpt
 
 python scripts/infer.py --config configs/infer_gtcrn.yaml
 

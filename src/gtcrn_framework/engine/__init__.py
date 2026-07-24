@@ -1,4 +1,4 @@
-from .checkpoint import load_checkpoint, save_checkpoint
+from .checkpoint import extract_model_state_dict, load_checkpoint, save_checkpoint
 from .callbacks import EarlyStopping
 from .distributed import (
     DistributedContext,

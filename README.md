@@ -28,7 +28,7 @@
 1. 安装：`pip install -e .`
 2. 生成样例数据：`python scripts/make_sample_dataset.py --root data/sample`
 3. 训练：`python scripts/train.py --config configs/train_gtcrn.yaml`
-4. 断点恢复训练：`python scripts/train.py --config configs/train_gtcrn.yaml --resume checkpoints/gtcrn_baseline/last.pt`
+4. 完整断点恢复：`python scripts/train.py --config configs/train_gtcrn.yaml --resume checkpoints/gtcrn_baseline/last.ckpt`（`.pt` 仅作权重 warm start）
 5. 离线推理：`python scripts/infer.py --config configs/infer_gtcrn.yaml`
 6. 流式推理：`python scripts/stream_infer.py --config configs/stream_infer_gtcrn.yaml --chunk-size 1024`
 7. TensorBoard：`tensorboard --logdir checkpoints/gtcrn_baseline/logs/tensorboard`
@@ -48,6 +48,19 @@
 21. 中文流式推理配置：`configs/stream_infer_gtcrn_cn.yaml`
 22. 中文 sample 离线推理配置：`configs/infer_gtcrn_cn_sample.yaml`
 23. 中文 sample 流式推理配置：`configs/stream_infer_gtcrn_cn_sample.yaml`
+24. 24 kHz / 5 ms hop / 20 ms 对称窗低 SNR 方案：`LOW_SNR_24K_GUIDE.md`
+
+## 24 kHz 低 SNR 训练
+
+针对 `-15～15 dB` 和谐波间残噪的实现位于：
+
+- `configs/train_gtcrn_24k_low_snr.yaml`：24 kHz 低频 GTCRN/ERB + HighFreqLayer、在线分层混音/RIR 和组合 loss
+- `configs/infer_gtcrn_24k_low_snr.yaml` / `configs/stream_infer_gtcrn_24k_low_snr.yaml`：参数完全一致的推理入口
+- `src/gtcrn_framework/losses/low_snr.py`：低 SNR / 多分辨率 / phase / 高频重建 / target-derived tonal 峰谷目标
+- `scripts/evaluate_pesq.py`：`-15,-14,…,15 dB` 逐桶 WB-PESQ `> 2.0`，并校验 WB-PESQ 看不到的 8–12 kHz
+- `LOW_SNR_24K_GUIDE.md`：数据准备、训练、验收和调参说明
+
+模型代码基于 Rong Xiaobin 的[官方 GTCRN 实现](https://github.com/Xiaobin-Rong/gtcrn)，上游 MIT 许可见 `LICENSES/GTCRN-MIT.txt`。
 
 说明：
 - 单卡训练继续使用：`python scripts/train.py --config configs/train_gtcrn.yaml`

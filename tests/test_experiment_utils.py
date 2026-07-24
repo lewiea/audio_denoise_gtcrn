@@ -3,7 +3,7 @@ from pathlib import Path
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from gtcrn_framework.engine.checkpoint import load_checkpoint, save_checkpoint
+from gtcrn_framework.engine.checkpoint import extract_model_state_dict, load_checkpoint, save_checkpoint
 from gtcrn_framework.models.gtcrn import GTCRN
 from gtcrn_framework.utils.experiment import append_metrics_jsonl, create_text_logger
 
@@ -29,6 +29,18 @@ def test_checkpoint_roundtrip_restores_epoch_and_best_loss(tmp_path: Path):
     assert restored['epoch'] == 3
     assert restored['best_loss'] == 0.8
     assert restored['valid_metrics']['loss'] == 0.8
+
+
+def test_extract_model_state_dict_accepts_lightning_checkpoint():
+    model = GTCRN()
+    lightning_checkpoint = {
+        'state_dict': {f'model.{key}': value for key, value in model.state_dict().items()},
+        'optimizer_states': [],
+    }
+
+    extracted = extract_model_state_dict(lightning_checkpoint)
+
+    assert set(extracted) == set(model.state_dict())
 
 
 def test_experiment_logging_writes_text_and_jsonl(tmp_path: Path):
