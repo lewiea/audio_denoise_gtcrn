@@ -90,6 +90,7 @@ def main() -> None:
                 f'extra_ids={extra[:5]} (total={len(extra)})'
             )
     records: list[dict] = []
+    has_high_frequency_band = audio_cfg.sample_rate / 2 > 8000.0
     with torch.inference_mode():
         for index in range(len(dataset)):
             item = dataset[index]
@@ -113,12 +114,23 @@ def main() -> None:
                 'enhanced_pesq': wideband_pesq(enhanced, clean, audio_cfg.sample_rate),
                 'enhanced_si_snr': float(si_snr(enhanced.unsqueeze(0), clean.unsqueeze(0)).item()),
                 'lsd_0_8k': log_spectral_distance(enhanced, clean, audio_cfg, 0.0, 8000.0),
-                'lsd_8_12k': log_spectral_distance(enhanced, clean, audio_cfg, 8000.0, 12000.0),
-                'noisy_hf_nmse_db': target_active_band_nmse(
-                    noisy, clean, audio_cfg, 8000.0, 12000.0
+                # A 16 kHz experiment ends exactly at 8 kHz. Keep the report
+                # schema stable, but use JSON null instead of non-standard NaN
+                # for the 24 kHz-only high-frequency diagnostics.
+                'lsd_8_12k': (
+                    log_spectral_distance(enhanced, clean, audio_cfg, 8000.0, 12000.0)
+                    if has_high_frequency_band
+                    else None
                 ),
-                'enhanced_hf_nmse_db': target_active_band_nmse(
-                    enhanced, clean, audio_cfg, 8000.0, 12000.0
+                'noisy_hf_nmse_db': (
+                    target_active_band_nmse(noisy, clean, audio_cfg, 8000.0, 12000.0)
+                    if has_high_frequency_band
+                    else None
+                ),
+                'enhanced_hf_nmse_db': (
+                    target_active_band_nmse(enhanced, clean, audio_cfg, 8000.0, 12000.0)
+                    if has_high_frequency_band
+                    else None
                 ),
             }
             records.append(record)
