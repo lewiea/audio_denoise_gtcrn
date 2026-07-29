@@ -1,0 +1,158 @@
+seed: 42
+device: cuda
+
+distributed:
+  enabled: false
+  backend: auto
+  init_method: env://
+
+# At 16 kHz the complete 0--8 kHz one-sided spectrum is processed by the
+# stock GTCRN/ERB backbone.  No HighFreqLayer is constructed at Nyquist.
+model:
+  erb_subband_1: 65
+  erb_subband_2: 64
+  erb_high_lim: 8000
+  erb_input_sample_rate: 16000
+  normalize_input: true
+  normalization_epsilon: 0.0001
+
+dataset:
+  sample_rate: 16000
+  n_fft: 512
+  hop_length: 80        # 5 ms
+  win_length: 320       # 20 ms
+  center: true          # symmetric analysis window, ~10 ms analysis look-ahead
+  pad_mode: reflect
+  window_periodic: false  # mathematically symmetric sqrt-Hann
+
+  # These roots are created from data/raw by the 16 kHz data preparation step.
+  # Train speakers/noises/RIRs must stay disjoint from the locked valid split.
+  train:
+    type: dynamic_mix
+    clean_dirs:
+      - data/raw/clean_16k/train
+    noise_dirs:
+      - data/raw/noise_16k/train
+    rir_dirs:
+      - data/raw/rir_16k/train
+    rir_probability: 0.40
+    rir_max_seconds: 1.0
+    rir_direct_path_threshold_db: -20
+    min_source_sample_rate: 16000
+    examples_per_epoch: 50000
+    segment_seconds: 4.0
+    resample: true
+    clean_level_dbfs_min: -30
+    clean_level_dbfs_max: -18
+    min_clean_active_rms: 0.0001
+    min_noise_rms: 0.00001
+    max_noise_attempts: 8
+    max_clean_gain_db: 40
+    # Deliberately over-sample the hard end while retaining clean identity and
+    # moderate-SNR examples needed to control speech distortion.
+    snr_distribution:
+      - {condition: mix, probability: 0.20, min_db: -15, max_db: -15}
+      - {condition: mix, probability: 0.25, min_db: -15, max_db: -10}
+      - {condition: mix, probability: 0.20, min_db: -10, max_db: -5}
+      - {condition: mix, probability: 0.12, min_db: -5, max_db: 0}
+      - {condition: mix, probability: 0.08, min_db: 0, max_db: 5}
+      - {condition: mix, probability: 0.10, min_db: 5, max_db: 15}
+      - {condition: clean, probability: 0.05}
+  valid:
+    type: paired
+    noisy_dir: data/prepared/gtcrn_16k_low_snr/valid/noisy
+    clean_dir: data/prepared/gtcrn_16k_low_snr/valid/clean
+
+loader:
+  # Batch 24 also fits the local 8 GiB GPU (~5.8 GiB reserved), but 16 leaves
+  # enough headroom for desktop GPU users and long-run allocator variation.
+  batch_size: 16
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: true
+
+loss:
+  name: low_snr
+  compression: 0.3
+  complex_ratio: 0.3
+  charbonnier_delta: 0.001
+  spectral_epsilon: 0.001
+  rms_floor: 0.0001
+  # Samples near -15 dB receive about 1.63x the ordinary speech-loss weight.
+  low_snr_boost: 0.75
+  low_snr_center_db: -10
+  low_snr_temperature_db: 3
+  # 10/20/40 ms analysis scales with 2.5/5/10 ms hops.
+  mrstft_resolutions:
+    - [256, 160, 40]
+    - [512, 320, 80]
+    - [1024, 640, 160]
+  harmonic_resolution: [1024, 640, 160]
+  harmonic_warmup_steps: 8000
+  harmonic_ramp_steps: 12000
+  valley_ratio: 0.35
+  peak_ratio: 0.55
+  peak_pool_bins: 17
+  harmonic_floor_ratio: 0.02
+  harmonic_margin_db: 1.0
+  harmonic_min_hz: 80
+  harmonic_max_hz: 8000
+  # Equal to Nyquist: the 24 kHz-only high-band term returns exactly zero.
+  high_frequency_min_hz: 8000
+  phase_epsilon: 0.001
+  phase_floor_db: -35
+  phase_warmup_steps: 3000
+  phase_ramp_steps: 7000
+  # Sum is 1.0. The removed 8--12 kHz weight is reassigned to phase,
+  # inter-harmonic valleys, SI-SDR and full-band reconstruction.
+  weights:
+    compressed_spectral: 0.36
+    multi_resolution_stft: 0.14
+    waveform: 0.13
+    si_sdr: 0.10
+    spectral_valley: 0.12
+    harmonic_peak: 0.07
+    high_frequency_spectral: 0.00
+    phase: 0.08
+  auxiliary:
+    fraction: 0.25
+    every_n_steps: 1
+    identity_weight: 0.10
+    noise_weight: 0.10
+
+optimizer:
+  name: adamw
+  lr: 0.001
+  weight_decay: 0.00001
+
+scheduler:
+  name: warmup_cosine
+  warmup_epochs: 3
+  total_epochs: 100
+  min_lr_ratio: 0.02
+
+trainer:
+  epochs: 100
+  grad_clip: 5.0
+  amp: true
+  checkpoint_dir: checkpoints/gtcrn_16k_low_snr
+  log_dir: checkpoints/gtcrn_16k_low_snr/logs
+  resume_from: null
+  candidate_checkpoints: 5
+  early_stopping:
+    enabled: true
+    patience: 12
+    min_delta: 0.0001
+
+# The gate is per integer-SNR bucket: every bucket from -15 through +15 dB
+# needs at least 50 utterances and a mean WB-PESQ strictly greater than 2.0.
+evaluation:
+  checkpoint: checkpoints/gtcrn_16k_low_snr/best.pt
+  manifest: data/prepared/gtcrn_16k_low_snr/manifest.jsonl
+  output_json: outputs/gtcrn_16k_low_snr/pesq_by_snr.json
+  snr_bins_db: [-15, -14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+  snr_tolerance_db: 0.25
+  max_manifest_snr_error_db: 0.25
+  min_samples_per_bin: 50
+  min_mean_pesq: 2.0
+  min_utterance_pesq: null

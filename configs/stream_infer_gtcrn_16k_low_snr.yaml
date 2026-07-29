@@ -1,0 +1,21 @@
+device: cuda
+checkpoint: checkpoints/gtcrn_16k_low_snr/best.pt
+input_wav: data/prepared/gtcrn_16k_low_snr/valid/noisy/valid_00000.wav
+output_wav: outputs/gtcrn_16k_low_snr/enhanced_stream.wav
+
+model:
+  erb_subband_1: 65
+  erb_subband_2: 64
+  erb_high_lim: 8000
+  erb_input_sample_rate: 16000
+  normalize_input: true
+  normalization_epsilon: 0.0001
+
+audio:
+  sample_rate: 16000
+  n_fft: 512
+  hop_length: 80
+  win_length: 320
+  center: true
+  pad_mode: reflect
+  window_periodic: false
