@@ -151,6 +151,10 @@ def test_layout_is_dry_by_default_then_applies_idempotently_without_leakage(tmp_
     }
     assert demand_splits == {"train", "valid", "test"}
 
+    # An unrelated user-created symlink under a managed root is not ours and
+    # must survive every subsequent apply.
+    user_link = raw / "noise_16k" / "train" / "user_extra.wav"
+    user_link.symlink_to(os.path.relpath(protected_source, user_link.parent))
     second = _run(raw, "--apply")
     second_summary = json.loads(second.stdout)
     assert second_summary["symlinks"]["created"] == 0
@@ -159,6 +163,32 @@ def test_layout_is_dry_by_default_then_applies_idempotently_without_leakage(tmp_
     assert second_summary["manifest_written"] is False
     assert second_summary["audit_written"] is False
     assert manifest_path.read_bytes() == manifest_bytes
+    assert user_link.is_symlink()
+
+    # A disappeared source makes its prior generated link owned-and-stale, so
+    # it is pruned.  If a user changes another prior link's target, ownership
+    # proof no longer matches and that link is preserved instead.
+    dns_entries = [entry for entry in entries if entry["dataset"] == "dns"]
+    owned_stale, user_modified = dns_entries[:2]
+    owned_stale_link = raw / owned_stale["link"]
+    user_modified_link = raw / user_modified["link"]
+    (raw / owned_stale["source"]).unlink()
+    (raw / user_modified["source"]).unlink()
+    user_modified_link.unlink()
+    user_modified_link.symlink_to(
+        os.path.relpath(protected_source, user_modified_link.parent)
+    )
+
+    third = _run(raw, "--apply")
+    third_summary = json.loads(third.stdout)
+    assert third_summary["symlinks"]["stale_removed"] == 1
+    assert third_summary["symlinks"]["stale_preserved"] == 1
+    assert not owned_stale_link.exists()
+    assert not owned_stale_link.is_symlink()
+    assert user_link.is_symlink()
+    assert user_link.resolve() == protected_source.resolve()
+    assert user_modified_link.is_symlink()
+    assert user_modified_link.resolve() == protected_source.resolve()
 
 
 def test_apply_refuses_to_overwrite_regular_files_in_managed_layout(tmp_path: Path):
@@ -173,3 +203,34 @@ def test_apply_refuses_to_overwrite_regular_files_in_managed_layout(tmp_path: Pa
     assert result.returncode == 2
     assert "Refusing to overwrite non-symlink content" in result.stderr
     assert conflict.read_text(encoding="utf-8") == "user data"
+
+
+def test_apply_does_not_adopt_an_unowned_symlink_at_an_expected_path(tmp_path: Path):
+    raw = tmp_path / "raw"
+    _fixture(raw)
+    source_relative = "aishell1/wav_extracted/S0001/train/S0001/a.wav"
+    source = raw / source_relative
+    digest = hashlib.sha256(source_relative.encode("utf-8")).hexdigest()[:10]
+    collision = (
+        raw
+        / "clean_16k"
+        / "train"
+        / "aishell1"
+        / "wav_extracted"
+        / "S0001"
+        / "train"
+        / "S0001"
+        / f"a__{digest}.wav"
+    )
+    collision.parent.mkdir(parents=True)
+    target = os.path.relpath(source, collision.parent)
+    collision.symlink_to(target)
+
+    result = _run(raw, "--apply", check=False)
+
+    assert result.returncode == 2
+    assert "unowned/user-modified symlink" in result.stderr
+    assert collision.is_symlink()
+    assert os.readlink(collision) == target
+    assert not (raw / "gtcrn_16k_layout_manifest.json").exists()
+    assert len(list((raw / "clean_16k").rglob("*.wav"))) == 1

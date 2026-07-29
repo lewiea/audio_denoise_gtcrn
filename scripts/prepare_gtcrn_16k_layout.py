@@ -705,13 +705,26 @@ def _write_json_if_changed(path: Path, payload: object) -> bool:
 
 
 def _preflight_output_root(root: Path) -> None:
+    if root.is_symlink():
+        raise FileExistsError(f"Refusing to traverse symlinked managed root: {root}")
     if not root.exists():
         return
     for directory, directory_names, file_names in os.walk(root, followlinks=False):
         directory_path = Path(directory)
-        for name in [*directory_names, *file_names]:
+        for name in directory_names:
             path = directory_path / name
-            if path.is_symlink() or path.is_dir():
+            if path.is_symlink():
+                raise FileExistsError(
+                    f"Refusing to traverse symlinked directory in managed layout: {path}"
+                )
+            if path.is_dir():
+                continue
+            raise FileExistsError(
+                f"Refusing to overwrite non-symlink content in managed layout: {path}"
+            )
+        for name in file_names:
+            path = directory_path / name
+            if path.is_symlink():
                 continue
             raise FileExistsError(
                 f"Refusing to overwrite non-symlink content in managed layout: {path}"
@@ -724,7 +737,62 @@ def _link_target(source: Path, destination: Path, link_mode: str) -> str:
     return os.path.relpath(source.absolute(), start=destination.parent.absolute())
 
 
-def apply_layout(raw_root: Path, candidates: Sequence[Candidate], link_mode: str) -> dict[str, int]:
+def load_owned_links(manifest_path: Path, raw_root: Path) -> dict[Path, str]:
+    """Load links owned by a prior manifest and their exact original targets.
+
+    A path alone is insufficient proof of ownership: a user may have replaced
+    an old generated link.  Callers must also compare the current ``readlink``
+    value with the recorded target before mutating it.
+    """
+
+    if not manifest_path.exists():
+        return {}
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read previous layout manifest {manifest_path}: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        raise ValueError(f"Previous layout manifest has invalid structure: {manifest_path}")
+    previous_mode = payload.get("link_mode")
+    if previous_mode not in {"relative", "absolute"}:
+        raise ValueError(f"Previous layout manifest has invalid link_mode: {previous_mode!r}")
+
+    allowed_roots = set(KIND_DIRS.values())
+    owned: dict[Path, str] = {}
+    for entry in payload["entries"]:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Previous layout manifest contains a non-object entry: {manifest_path}")
+        link_value = entry.get("link")
+        source_value = entry.get("source")
+        if not isinstance(link_value, str) or not isinstance(source_value, str):
+            raise ValueError(f"Previous manifest entry lacks link/source strings: {entry!r}")
+        link_relative = Path(link_value)
+        source_relative = Path(source_value)
+        if (
+            link_relative.is_absolute()
+            or source_relative.is_absolute()
+            or ".." in link_relative.parts
+            or ".." in source_relative.parts
+            or not link_relative.parts
+            or link_relative.parts[0] not in allowed_roots
+        ):
+            raise ValueError(f"Unsafe path in previous layout manifest: {entry!r}")
+        destination = (raw_root / link_relative).absolute()
+        source = (raw_root / source_relative).absolute()
+        target = _link_target(source, destination, str(previous_mode))
+        prior = owned.get(destination)
+        if prior is not None and prior != target:
+            raise ValueError(f"Conflicting ownership entries for {destination}")
+        owned[destination] = target
+    return owned
+
+
+def apply_layout(
+    raw_root: Path,
+    candidates: Sequence[Candidate],
+    link_mode: str,
+    previous_owned: dict[Path, str],
+) -> dict[str, int]:
     roots = [raw_root / directory for directory in KIND_DIRS.values()]
     for root in roots:
         _preflight_output_root(root)
@@ -737,15 +805,39 @@ def apply_layout(raw_root: Path, candidates: Sequence[Candidate], link_mode: str
             raise ValueError(f"Destination collision: {destination}")
         expected[destination] = target
 
+    # Resolve every ownership conflict before creating a single new link, so a
+    # failed apply cannot leave a partially updated layout.
+    for destination, target in expected.items():
+        if destination.is_symlink():
+            current_target = os.readlink(destination)
+            prior_target = previous_owned.get(destination)
+            if current_target == target and prior_target == current_target:
+                continue
+            if prior_target is not None and current_target == prior_target:
+                continue
+            raise FileExistsError(
+                "Refusing to replace or adopt an unowned/user-modified symlink: "
+                f"{destination}"
+            )
+        if destination.exists():
+            raise FileExistsError(f"Refusing to overwrite {destination}")
+
     created = 0
     replaced = 0
     unchanged = 0
     for destination, target in sorted(expected.items(), key=lambda pair: str(pair[0])):
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.is_symlink():
-            if os.readlink(destination) == target:
+            current_target = os.readlink(destination)
+            prior_target = previous_owned.get(destination)
+            if current_target == target and prior_target == current_target:
                 unchanged += 1
                 continue
+            if prior_target is None or current_target != prior_target:
+                raise FileExistsError(
+                    "Refusing to replace an unowned or user-modified symlink: "
+                    f"{destination}"
+                )
             destination.unlink()
             replaced += 1
         elif destination.exists():  # Guarded by preflight, retained for races.
@@ -754,26 +846,24 @@ def apply_layout(raw_root: Path, candidates: Sequence[Candidate], link_mode: str
         created += 1
 
     stale_removed = 0
+    stale_preserved = 0
     expected_paths = set(expected)
-    for root in roots:
-        if not root.exists():
+    for path, prior_target in sorted(previous_owned.items(), key=lambda pair: str(pair[0])):
+        if path in expected_paths:
             continue
-        for path in sorted(root.rglob("*"), key=lambda value: len(value.parts), reverse=True):
-            if path.is_symlink() and path not in expected_paths:
-                path.unlink()
-                stale_removed += 1
-        for directory, _, _ in os.walk(root, topdown=False, followlinks=False):
-            current = Path(directory)
-            if current != root:
-                try:
-                    current.rmdir()
-                except OSError:
-                    pass
+        if path.is_symlink() and os.readlink(path) == prior_target:
+            path.unlink()
+            stale_removed += 1
+        elif path.is_symlink() or path.exists():
+            # The prior generated link was changed/replaced after the manifest
+            # was written.  It is no longer safe to treat it as ours.
+            stale_preserved += 1
     return {
         "created": created,
         "replaced": replaced,
         "unchanged": unchanged,
         "stale_removed": stale_removed,
+        "stale_preserved": stale_preserved,
     }
 
 
@@ -874,9 +964,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "leakage": leakage,
     }
     if args.apply:
-        summary["symlinks"] = apply_layout(raw_root, candidates, args.link_mode)
         manifest_path = args.manifest_json or raw_root / "gtcrn_16k_layout_manifest.json"
         audit_path = args.audit_json or raw_root / "gtcrn_16k_layout_audit.json"
+        previous_owned = load_owned_links(manifest_path, raw_root)
+        summary["symlinks"] = apply_layout(
+            raw_root,
+            candidates,
+            args.link_mode,
+            previous_owned,
+        )
         summary["manifest_written"] = _write_json_if_changed(manifest_path, manifest)
         summary["audit_written"] = _write_json_if_changed(audit_path, audit)
         summary["manifest"] = str(manifest_path)

@@ -59,7 +59,11 @@ scene 划分。MUSAN speech 不作为 noise，来源不可追溯的合成 babble
 ```
 
 这会为 `-15,-14,...,15 dB` 每个桶生成 100 条。SNR 网格只隔离加性噪声；
-去混响应另外用未见 room 的 RIR split 按 RT60/DRR 报告，不能混入同一 SNR 平均值。
+如果输出目录已存在，准备脚本会默认拒绝覆盖；确认要重建时显式增加 `--overwrite`，
+它只清理脚本拥有的 paired WAV 和清单，不触碰目录中的未知文件。
+
+当前仓库尚未实现按 RT60/DRR 分桶的去混响 evaluator。后续应使用未见 room 的 RIR
+split 单独报告去混响指标，不能把混响样本混入上述 additive-noise SNR 平均值。
 
 ## Loss
 
