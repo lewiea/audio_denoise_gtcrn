@@ -52,12 +52,12 @@
 
 ## 24 kHz 低 SNR 训练
 
-针对 `-15～15 dB` 和谐波间残噪的实现位于：
+针对 `-5～20 dB` 和谐波间残噪的实现位于：
 
 - `configs/train_gtcrn_24k_low_snr.yaml`：24 kHz 低频 GTCRN/ERB + HighFreqLayer、在线分层混音/RIR 和组合 loss
 - `configs/infer_gtcrn_24k_low_snr.yaml` / `configs/stream_infer_gtcrn_24k_low_snr.yaml`：参数完全一致的推理入口
 - `src/gtcrn_framework/losses/low_snr.py`：低 SNR / 多分辨率 / phase / 高频重建 / target-derived tonal 峰谷目标
-- `scripts/evaluate_pesq.py`：`-15,-14,…,15 dB` 逐桶 WB-PESQ `> 2.0`，并校验 WB-PESQ 看不到的 8–12 kHz
+- `scripts/evaluate_pesq.py`：`-5,-4,…,20 dB` 逐桶 WB-PESQ `> 2.0`，并校验 WB-PESQ 看不到的 8–12 kHz
 - `LOW_SNR_24K_GUIDE.md`：数据准备、训练、验收和调参说明
 
 模型代码基于 Rong Xiaobin 的[官方 GTCRN 实现](https://github.com/Xiaobin-Rong/gtcrn)，上游 MIT 许可见 `LICENSES/GTCRN-MIT.txt`。

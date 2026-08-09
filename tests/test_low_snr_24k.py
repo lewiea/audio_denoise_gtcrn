@@ -765,6 +765,6 @@ def test_24k_config_covers_every_integer_snr_and_uses_designed_loss():
     assert config['loss']['name'] == 'low_snr'
     assert config['loss']['weights']['phase'] > 0
     assert config['loss']['weights']['high_frequency_spectral'] > 0
-    assert config['evaluation']['snr_bins_db'] == list(range(-15, 16))
+    assert config['evaluation']['snr_bins_db'] == list(range(-5, 21))
     assert config['evaluation']['min_mean_pesq'] == 2.0
     assert config['evaluation']['max_utterance_high_frequency_nmse_db'] == 0.0

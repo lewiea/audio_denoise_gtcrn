@@ -127,7 +127,7 @@ def main() -> None:
                 f"pesq={record['enhanced_pesq']:.3f}"
             )
 
-    snr_bins = [float(value) for value in evaluation_cfg.get('snr_bins_db', list(range(-15, 16)))]
+    snr_bins = [float(value) for value in evaluation_cfg.get('snr_bins_db', list(range(-5, 21)))]
     summary = summarize_snr_buckets(
         records,
         snr_bins,

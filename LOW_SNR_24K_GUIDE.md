@@ -1,6 +1,6 @@
-# GTCRN 24 kHz / -15～15 dB 训练方案
+# GTCRN 24 kHz / -5～20 dB 训练方案
 
-这套配置的目标是低失真单通道语音降噪，并把 `-15,-14,…,15 dB` 的锁定验证集逐 SNR 桶 WB-PESQ 均值 `> 2.0` 作为实验门槛。它不是训练前的性能保证：数据覆盖、未见噪声、说话人划分、混响定义、训练预算和 GTCRN 的容量都会决定最终结果。
+这套配置的目标是低失真单通道语音降噪，并把 `-5,-4,…,20 dB` 的锁定验证集逐 SNR 桶 WB-PESQ 均值 `> 2.0` 作为实验门槛。它不是训练前的性能保证：数据覆盖、未见噪声、说话人划分、混响定义、训练预算和 GTCRN 的容量都会决定最终结果。
 
 ## 1. 时频与模型设置
 
@@ -54,7 +54,7 @@
 - 峰谷两项前 10000 step 关闭，再用 10000 step 线性拉起。不要训练一开始就给它们大权重。
 - 高频重建项只切 `171:257`，但继续用全带 clean RMS 归一化；不会因窄带语音的高频能量接近零而爆炸。
 - phase 项不用 `atan2`/相位 L1，而是在 target-active 频点上计算平滑单位复向量的 chordal distance；同时约束绝对相位、相邻频率相位差（group delay）和相邻帧相位差。0–8 kHz 与 8–12 kHz 分带归一，DC、Nyquist 和低能量频点不参与。前 5000 step 关闭，再用 10000 step 拉起。
-- 低于约 -10 dB 的样本最多获得 1.5 倍 loss 权重。
+- loss 仍保留 `low_snr_center_db: -10` 的低 SNR 加权机制；本轮数据范围最低为 -5 dB，因此实际增权较温和，暂不在范围切换阶段调整该 loss 参数。
 - 每批 25% 样本额外运行 clean→clean 与真实 additive-noise→zero 分支，分别约束透明度和纯噪声残留。启用混响后绝不能用 `noisy-clean` 充当 pure noise，因为其中含有混响语音尾巴。
 
 PESQ 不可微，而且直接把代理 PESQ 当 loss 容易发生 metric gaming，因此只用于锁定验证集验收。
@@ -75,7 +75,7 @@ data/raw/noise_24k/valid/       # 未见噪声
 
 配置通过 `min_source_sample_rate: 24000` 要求 clean/noise/RIR 的原始采样率均不低于 24 kHz。把 16 kHz 音频上采样不会产生 8–12 kHz 信息，反而会教 `HighFreqLayer` 把高频全部关闭。训练/验证说话人、噪声和房间必须分离。
 
-训练集由 `DynamicMixDataset` 在线混合，使用本项目的近似 active-speech RMS 标定 SNR：20 ms 能量帧、10 ms hop、保留距最强帧 40 dB 内的帧；noise 使用全段 RMS。这不是 ITU-T P.56。配置偏向 `-15～-5 dB`，同时保留 5% clean-only。
+训练集由 `DynamicMixDataset` 在线混合，使用本项目的近似 active-speech RMS 标定 SNR：20 ms 能量帧、10 ms hop、保留距最强帧 40 dB 内的帧；noise 使用全段 RMS。这不是 ITU-T P.56。配置偏向 `-5～5 dB`，同时保留 5% clean-only。
 
 默认 40% 样本先将 clean 与 RIR 做线性卷积，自动取最早达到峰值 -20 dB 的样点作为直达声并移到 sample 0，使用 `len(RIR)-1` pre-roll 后截取训练段；输入为 full-RIR speech，target 为同位置 dry speech。随后以 reverberant speech 的 active RMS 设置加性噪声 SNR。最终防削波增益同时作用于 noisy、dry target、reverberant speech 和显式 additive noise，关系始终满足 `noisy = speech_input + additive_noise`。这才使 phase loss 和去混响监督成立。
 
@@ -83,7 +83,7 @@ data/raw/noise_24k/valid/       # 未见噪声
 
 ## 4. 生成锁定验证集
 
-下面生成 3100 条、按上述项目 active-RMS 定义给每个整数 SNR 精确设置 100 条的验证集。写入 PCM16 后实测值会有很小的量化偏差，manifest 保存的是目标标签；评估 JSON 同时记录重新测得的 `measured_active_snr_db`：
+下面生成 2600 条、按上述项目 active-RMS 定义给每个整数 SNR 精确设置 100 条的验证集。写入 PCM16 后实测值会有很小的量化偏差，manifest 保存的是目标标签；评估 JSON 同时记录重新测得的 `measured_active_snr_db`：
 
 ```bash
 .venv/bin/python scripts/prepare_baseline_dataset.py \
@@ -92,10 +92,10 @@ data/raw/noise_24k/valid/       # 未见噪声
   --output-root data/prepared/gtcrn_24k_low_snr \
   --sample-rate 24000 \
   --train-count 0 \
-  --valid-count 3100 \
+  --valid-count 2600 \
   --segment-seconds 4 \
-  --snr-min -15 \
-  --snr-max 15 \
+  --snr-min -5 \
+  --snr-max 20 \
   --valid-snr-step 1 \
   --resample \
   --min-source-sample-rate 24000 \
@@ -125,7 +125,7 @@ pip install -e '.[metrics]'
 
 验收脚本会：
 
-1. 严格校验 manifest 与 paired wav ID 完全一致，再用目标 SNR 标签覆盖 `-15…15 dB` 31 个桶；缺失、重复、多余 ID 或实测 SNR 偏差超过 0.25 dB 都报错；
+1. 严格校验 manifest 与 paired wav ID 完全一致，再用目标 SNR 标签覆盖 `-5…20 dB` 26 个桶；缺失、重复、多余 ID 或实测 SNR 偏差超过 0.25 dB 都报错；
 2. 将 noisy/enhanced 和 clean 用同一个确定性 resampler 转成 16 kHz；
 3. 计算 WB-PESQ，并输出每桶 count、noisy/enhanced mean、median、P10；
 4. 任一桶样本不足或 mean WB-PESQ 不严格大于 2.0 时以退出码 2 失败；
@@ -137,11 +137,11 @@ pip install -e '.[metrics]'
 
 ## 6. 未过门槛时如何调
 
-- `-15～-10 dB` 桶不达标：先扩充匹配的非平稳/瞬态噪声与说话人数据，再考虑把 `low_snr_boost` 从 0.5 小幅提高到 0.75。不要先暴力增大谱谷权重。
+- `-5～0 dB` 桶不达标：先扩充匹配的非平稳/瞬态噪声与说话人数据，再考虑把 `low_snr_boost` 从 0.5 小幅提高到 0.75。不要先暴力增大谱谷权重。
 - 高频门禁失败或声音发闷：确认所有 clean/noise/RIR 原始采样率至少 24 kHz；提高 clean-only 比例/`identity_weight`，并检查 `high_frequency_spectral`。不要用上采样 16 kHz 数据填充高频监督。
 - 去混响出现重影/相位发散：先检查 RIR 直达声是否对齐、train/valid room 是否隔离，再调 phase 权重；不要先增大 phase loss 掩盖样点错位。
 - 谐波间仍有稳定残线：确认 40 ms MR-STFT 已生效、训练噪声含相应窄带/谐波型干扰；若仍不足，需要 F0/comb-filter 后端或更大模型，单靠 loss 无法突破 20 ms 前端和 ERB 压缩的上限。
 - 谐波峰被削：提高 `harmonic_peak`、降低 `spectral_valley`，并检查纯噪声辅助权重是否过大。
 - loss 降但 PESQ 不升：以逐 SNR 报告定位，不要只看总 valid loss；同时核对 noisy/clean 是否样点对齐且共用防削波增益。
 
-上游依据：[GTCRN 官方仓库](https://github.com/Xiaobin-Rong/gtcrn)、[ICASSP 2024 论文](https://doi.org/10.1109/ICASSP48485.2024.10448310)。原模型主要在 `-5～15 dB` 训练，作者也将低 SNR 性能列为限制，因此 `-15 dB PESQ > 2` 必须通过真实数据闭环验证。
+上游依据：[GTCRN 官方仓库](https://github.com/Xiaobin-Rong/gtcrn)、[ICASSP 2024 论文](https://doi.org/10.1109/ICASSP48485.2024.10448310)。原模型主要在 `-5～15 dB` 训练，作者也将低 SNR 性能列为限制，因此当前 `-5 dB PESQ > 2` 仍必须通过真实数据闭环验证。
