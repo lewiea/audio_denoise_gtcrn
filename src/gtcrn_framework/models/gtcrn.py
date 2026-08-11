@@ -202,14 +202,22 @@ class DPGRNN(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self):
+    def __init__(self, channel: int = 16):
         super().__init__()
+        if channel <= 0:
+            raise ValueError('channel must be positive')
+        if channel % 2 != 0:
+            raise ValueError('channel must be even')
+        self.channel = channel
+        # The input is changed to process two frames at once by concatenating
+        # odd/even frames along the channel dimension. With SFE(kernel=3)
+        # this produces 18 input channels to the first conv (6*3).
         self.en_convs = nn.ModuleList([
-            ConvBlock(9, 16, (1, 5), stride=(1, 2), padding=(0, 2)),
-            ConvBlock(16, 16, (1, 5), stride=(1, 2), padding=(0, 2), groups=2),
-            GTConvBlock(16, 16, (3, 3), stride=(1, 1), padding=(0, 1), dilation=(1, 1)),
-            GTConvBlock(16, 16, (3, 3), stride=(1, 1), padding=(0, 1), dilation=(2, 1)),
-            GTConvBlock(16, 16, (3, 3), stride=(1, 1), padding=(0, 1), dilation=(5, 1)),
+            ConvBlock(18, self.channel, (1, 5), stride=(1, 2), padding=(0, 2)),
+            ConvBlock(self.channel, self.channel, (1, 5), stride=(1, 2), padding=(0, 2), groups=2),
+            GTConvBlock(self.channel, self.channel, (3, 3), stride=(1, 1), padding=(0, 1), dilation=(1, 1)),
+            GTConvBlock(self.channel, self.channel, (3, 3), stride=(1, 1), padding=(0, 1), dilation=(2, 1)),
+            GTConvBlock(self.channel, self.channel, (3, 3), stride=(1, 1), padding=(0, 1), dilation=(5, 1)),
         ])
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -221,14 +229,19 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self):
+    def __init__(self, channel: int = 16):
         super().__init__()
+        if channel <= 0:
+            raise ValueError('channel must be positive')
+        if channel % 2 != 0:
+            raise ValueError('channel must be even')
+        self.channel = channel
         self.de_convs = nn.ModuleList([
-            GTConvBlock(16, 16, (3, 3), stride=(1, 1), padding=(10, 1), dilation=(5, 1), use_deconv=True),
-            GTConvBlock(16, 16, (3, 3), stride=(1, 1), padding=(4, 1), dilation=(2, 1), use_deconv=True),
-            GTConvBlock(16, 16, (3, 3), stride=(1, 1), padding=(2, 1), dilation=(1, 1), use_deconv=True),
-            ConvBlock(16, 16, (1, 5), stride=(1, 2), padding=(0, 2), groups=2, use_deconv=True),
-            ConvBlock(16, 2, (1, 5), stride=(1, 2), padding=(0, 2), use_deconv=True, is_last=True),
+            GTConvBlock(self.channel, self.channel, (3, 3), stride=(1, 1), padding=(10, 1), dilation=(5, 1), use_deconv=True),
+            GTConvBlock(self.channel, self.channel, (3, 3), stride=(1, 1), padding=(4, 1), dilation=(2, 1), use_deconv=True),
+            GTConvBlock(self.channel, self.channel, (3, 3), stride=(1, 1), padding=(2, 1), dilation=(1, 1), use_deconv=True),
+            ConvBlock(self.channel, self.channel, (1, 5), stride=(1, 2), padding=(0, 2), groups=2, use_deconv=True),
+            ConvBlock(self.channel, 2, (1, 5), stride=(1, 2), padding=(0, 2), use_deconv=True, is_last=True),
         ])
 
     def forward(
@@ -243,7 +256,7 @@ class Decoder(nn.Module):
         for i in range(num_layers):
             decoder_input = x + en_outs[num_layers - 1 - i]
             if i == num_layers - 1:
-                # Rich 16-channel, 65-band decoder state used by the optional
+                # Rich channel-channel, 65-band decoder state used by the optional
                 # high-frequency head. The ordinary 16 kHz path ignores it.
                 context = decoder_input
             x = self.de_convs[i](decoder_input)
@@ -319,15 +332,19 @@ class HighFreqLayer(nn.Module):
         )
 
     def forward(self, context: torch.Tensor, noisy_high_spec: torch.Tensor) -> torch.Tensor:
+        if context.ndim != 4 or context.shape[1] != self.context_projection.in_channels:
+            raise ValueError(
+                f'Expected context shaped [batch, {self.context_projection.in_channels}, frame, frequency]'
+            )
         if noisy_high_spec.ndim != 4 or noisy_high_spec.shape[1] != 2:
             raise ValueError('Expected noisy_high_spec shaped [batch, 2, frame, frequency]')
+        if context.shape[0] != noisy_high_spec.shape[0] or context.shape[2] != noisy_high_spec.shape[2]:
+            raise ValueError('High-frequency context and spectrum batch/frame dimensions differ')
         if noisy_high_spec.shape[-1] != self.high_frequency_bins:
             raise ValueError(
                 f'Expected {self.high_frequency_bins} high-frequency bins, '
                 f'got {noisy_high_spec.shape[-1]}'
             )
-        if context.shape[0] != noisy_high_spec.shape[0] or context.shape[2] != noisy_high_spec.shape[2]:
-            raise ValueError('High-frequency context and spectrum batch/frame dimensions differ')
 
         autocast_context = (
             torch.autocast(device_type=context.device.type, enabled=False)
@@ -418,15 +435,19 @@ class GTCRN(nn.Module):
             fs=self.erb_input_sample_rate,
         )
         self.sfe = SFE(3, 1)
-        self.encoder = Encoder()
-        self.dpgrnn1 = DPGRNN(16, 33, 16)
-        self.dpgrnn2 = DPGRNN(16, 33, 16)
-        self.decoder = Decoder()
+        # number of internal feature channels used by encoder/decoder/backbone
+        self.channel = 16
+        if self.channel % 2 != 0:
+            raise ValueError('channel must be even')
+        self.encoder = Encoder(self.channel)
+        self.dpgrnn1 = DPGRNN(self.channel, 33, self.channel)
+        self.dpgrnn2 = DPGRNN(self.channel, 33, self.channel)
+        self.decoder = Decoder(self.channel)
         self.mask = Mask()
         self.high_freq_layer = (
-            HighFreqLayer(
+                HighFreqLayer(
                 self.high_frequency_bins,
-                context_channels=16,
+                context_channels=self.channel,
                 hidden_channels=highfreq_hidden_channels,
                 normalization_epsilon=normalization_epsilon,
             )
@@ -473,30 +494,68 @@ class GTCRN(nn.Module):
                 f'Expected {self.n_frequency_bins} one-sided FFT bins, got {spec.shape[1]}'
             )
 
-        normalized_spec, inverse_scale = self.norm(spec)
-        spec_ref = normalized_spec.permute(0, 3, 2, 1)
-        low_spec_ref = spec_ref[..., : self.low_frequency_bins]
-        spec_real = low_spec_ref[:, 0]
-        spec_imag = low_spec_ref[:, 1]
-        spec_mag = torch.sqrt(spec_real.square() + spec_imag.square() + 1e-12)
-        feat = torch.stack([spec_mag, spec_real, spec_imag], dim=1)
+        # If an odd number of frames, pad the last frame so pairs are complete.
+        orig_frames = spec.shape[2]
+        padded = False
+        if orig_frames % 2 == 1:
+            spec = torch.cat([spec, spec[..., -1:, :]], dim=2)
+            padded = True
+
+        # normalized_spec, inverse_scale = self.norm(spec)
+        
+        spec = spec.permute(0, 3, 2, 1).contiguous()
+        high_spec_ref = spec[..., self.low_frequency_bins :] # B, C, T, F
+        B, C, T, F = spec.shape
+        spec_odd = spec[..., 1::2, :]
+        spec_even = spec[..., 0::2, :]
+        spec_odd_real = spec_odd[:, 0].permute(0, 2, 1)
+        spec_odd_imag = spec_odd[:, 1].permute(0, 2, 1)
+        spec_even_real = spec_even[:, 0].permute(0, 2, 1)
+        spec_even_imag = spec_even[:, 1].permute(0, 2, 1)
+        spec_odd_mag = torch.sqrt(spec_odd_real.square() + spec_odd_imag.square() + 1e-12)
+        spec_even_mag = torch.sqrt(spec_even_real.square() + spec_even_imag.square() + 1e-12)
+        feat = torch.stack([spec_odd_mag, spec_odd_real, spec_odd_imag, spec_even_mag, spec_even_real, spec_even_imag], dim=1)
+
+        # Split into even/odd frames *before* frequency resizing so each
+        # paired timestep carries both frames' features. This turns the
+        # per-frame 3-channel `feat` into a 6-channel paired-feature tensor.
+        high_spec_mag = spec_even_mag[..., self.low_frequency_bins :]
+        feat = feat[..., : self.low_frequency_bins]
+
         # A 24 kHz spectrum contributes only its 0--8 kHz bins. They are
         # interpolated onto the stock 16 kHz/257-bin grid so the official
         # 65+64 ERB topology and all neural-layer tensor widths are preserved.
-        feat = _resize_frequency(feat, self.erb_input_bins)
+        # Resize frequency on the paired features and apply the ERB mapping.
         feat = self.erb.bm(feat)
+
+        # Apply SFE and downstream network on paired frames.
         feat = self.sfe(feat)
         feat, en_outs = self.encoder(feat)
         feat = self.dpgrnn1(feat)
         feat = self.dpgrnn2(feat)
-        mask_feat, high_context = self.decoder(feat, en_outs, return_context=True)
-        low_mask = _resize_frequency(self.erb.bs(mask_feat), self.low_frequency_bins)
-        enhanced_parts = [self.mask(low_mask, low_spec_ref)]
+        mask_feat = self.decoder(feat, en_outs)
+        low_mask = self.erb.bs(mask_feat)
+        # Expand paired masks back to per-frame masks by repeating each pair
+        # prediction for the two original frames.
+        # low_mask_paired = _resize_frequency(self.erb.bs(mask_feat), self.low_frequency_bins)
+        low_mask = low_mask.repeat_interleave(repeat=2, dim=2)[:, :, :orig_frames, :]
+        # Ensure low_spec_ref matches padded frames (it was created from padded spec)
+        enhanced_parts = self.mask(low_mask, spec[:, :, :orig_frames, :].permute(0, 3, 2, 1))
 
         if self.high_freq_layer is not None:
-            high_spec_ref = spec_ref[..., self.low_frequency_bins :]
-            high_mask = self.high_freq_layer(high_context, high_spec_ref)
-            enhanced_parts.append(self.mask(high_mask, high_spec_ref))
+            # Repeat decoder context to match original per-frame temporal rate.
+            spec_high = enhanced_parts[:, :, :2, :]
+            spec_high_mag = torch.norm(spec_high, dim=1, keepdim=True)
+            # high_context_expanded = high_context.repeat_interleave(2, dim=2)
+            high_mask = self.high_freq_layer(spec_high_mag, high_spec_mag)
+            high_mask = high_mask.repeat_interleave(repeat=2, dim=2)[:, :, :orig_frames, :] # B, 2, T, F
+            high_spec_enhanced = high_spec_ref.permute(0, 3, 2, 1) * high_mask
+            enhanced_parts = torch.cat([enhanced_parts, high_spec_enhanced], dim=-1)
 
-        normalized_enhanced = torch.cat(enhanced_parts, dim=-1).permute(0, 3, 2, 1)
-        return self.inorm(normalized_enhanced, inverse_scale)
+        # normalized_enhanced = torch.cat(enhanced_parts, dim=-1).permute(0, 3, 2, 1)
+        # enhanced = self.inorm(normalized_enhanced, inverse_scale)
+
+        # If we padded an extra frame, remove it to restore original length.
+        if padded:
+            enhanced = enhanced[:, :, :orig_frames, :]
+        return enhanced
